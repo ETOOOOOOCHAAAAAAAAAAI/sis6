@@ -1,0 +1,249 @@
+﻿---
+- name: CurEx-API Full-Stack Rollout and Automated Smoke Tests
+  hosts: currency_servers
+  become: yes
+  vars:
+    app_dir: /opt/currency-api
+    log_dir: /var/log/currency-api
+    data_dir: /var/lib/currency-api/data
+    conf_dir: /etc/currency-api
+    docker_image: "chaaaaaai/curex-converter:v1"
+
+  tasks:
+    - name: Install system, build, and container packages
+      apt:
+        name:
+          - nginx
+          - golang-go
+          - sqlite3
+          - jq
+          - curl
+          - ufw
+          - docker.io
+        state: present
+        update_cache: yes
+
+    - name: Ensure Docker daemon is running
+      systemd:
+        name: docker
+        enabled: yes
+        state: started
+
+    - name: Create RBAC groups
+      group:
+        name: "{{ item }}"
+        state: present
+      loop:
+        - sysadmins
+        - auditors
+        - deployers
+        - currencyapp
+
+    - name: Create administrative and service users
+      user:
+        name: "{{ item.name }}"
+        group: "{{ item.group }}"
+        groups: "{{ item.groups | default(omit) }}"
+        shell: "{{ item.shell }}"
+        system: "{{ item.system | default(false) }}"
+        create_home: "{{ item.create_home | default(true) }}"
+      loop:
+        - { name: "sysadmin_alex", group: "sysadmins", groups: "sudo", shell: "/bin/bash" }
+        - { name: "auditor_mike", group: "auditors", groups: "currencyapp", shell: "/bin/bash" }
+        - { name: "deployer", group: "deployers", groups: "docker", shell: "/bin/bash" }
+        - { name: "currencyapp", group: "currencyapp", shell: "/usr/sbin/nologin", system: true, create_home: false }
+
+    - name: Configure granular sudoers rules
+      copy:
+        dest: "{{ item.dest }}"
+        content: "{{ item.content }}\n"
+        mode: '0440'
+        validate: 'visudo -cf %s'
+      loop:
+        - { dest: "/etc/sudoers.d/10-auditors", content: "%auditors ALL=(ALL) /usr/bin/journalctl, /usr/bin/systemctl status currency-api" }
+        - { dest: "/etc/sudoers.d/20-deployers", content: "deployer ALL=(ALL) NOPASSWD: /usr/bin/systemctl restart currency-api, /usr/bin/systemctl status currency-api" }
+
+    - name: Setup SSH directory and ed25519 key for deployer
+      file:
+        path: /home/deployer/.ssh
+        state: directory
+        owner: deployer
+        group: deployers
+        mode: '0700'
+
+    - name: Generate ed25519 SSH keypair for deployer
+      openssh_keypair:
+        path: /home/deployer/.ssh/deployer_key
+        type: ed25519
+        owner: deployer
+        group: deployers
+      register: deployer_ssh_key
+
+    - name: Authorize deployer public key
+      copy:
+        content: "{{ deployer_ssh_key.public_key }}\n"
+        dest: /home/deployer/.ssh/authorized_keys
+        owner: deployer
+        group: deployers
+        mode: '0600'
+
+    - name: Create FHS application directories
+      file:
+        path: "{{ item.path }}"
+        state: directory
+        owner: "{{ item.owner }}"
+        group: "{{ item.group }}"
+        mode: "{{ item.mode }}"
+      loop:
+        - { path: "{{ app_dir }}/bin", owner: "root", group: "deployers", mode: "0775" }
+        - { path: "{{ log_dir }}", owner: "currencyapp", group: "currencyapp", mode: "0750" }
+        - { path: "{{ data_dir }}", owner: "currencyapp", group: "currencyapp", mode: "0750" }
+        - { path: "{{ conf_dir }}", owner: "root", group: "currencyapp", mode: "0750" }
+
+    - name: Copy Go source code and build binary
+      copy:
+        src: files/main.go
+        dest: /tmp/main.go
+
+    - name: Compile Go binary
+      command: go build -o {{ app_dir }}/bin/currency-api /tmp/main.go
+      args:
+        creates: "{{ app_dir }}/bin/currency-api"
+
+    - name: Configure systemd service for currency-api
+      copy:
+        dest: /etc/systemd/system/currency-api.service
+        content: |
+          [Unit]
+          Description=CurEx-API Go Currency Service
+          After=network.target
+
+          [Service]
+          Type=simple
+          User=currencyapp
+          Group=currencyapp
+          WorkingDirectory=/opt/currency-api
+          ExecStart=/opt/currency-api/bin/currency-api
+          Restart=always
+          RestartSec=3
+
+          [Install]
+          WantedBy=multi-user.target
+      notify: Restart currency-api
+
+    - name: Enable and start currency-api service
+      systemd:
+        name: currency-api
+        enabled: yes
+        state: started
+        daemon_reload: yes
+
+    - name: Run CurEx-Converter Docker container
+      command: docker run -d --name curex-converter --restart always -p 5000:5000 {{ docker_image }}
+      register: docker_run
+      failed_when: docker_run.rc != 0 and 'Conflict' not in docker_run.stderr
+      changed_when: docker_run.rc == 0
+
+    - name: Configure Nginx reverse proxy
+      copy:
+        dest: /etc/nginx/sites-available/currency-api
+        content: |
+          server {
+              listen 80;
+              server_name _;
+
+              location /api/rates {
+                  proxy_pass http://127.0.0.1:8080/api/rates;
+                  proxy_set_header Host $host;
+              }
+
+              location /api/convert {
+                  proxy_pass http://127.0.0.1:5000/;
+                  proxy_set_header Host $host;
+              }
+          }
+      notify: Restart nginx
+
+    - name: Enable currency-api site and disable default site
+      file:
+        src: /etc/nginx/sites-available/currency-api
+        path: /etc/nginx/sites-enabled/currency-api
+        state: link
+      notify: Restart nginx
+
+    - name: Remove default Nginx config
+      file:
+        path: /etc/nginx/sites-enabled/default
+        state: absent
+      notify: Restart nginx
+
+    - name: Start Nginx service
+      systemd:
+        name: nginx
+        enabled: yes
+        state: started
+
+    - name: Flush handlers before firewall and smoke tests
+      meta: flush_handlers
+
+    - name: Allow SSH and HTTP in UFW
+      ufw:
+        rule: allow
+        port: "{{ item }}"
+        proto: tcp
+      loop:
+        - '22'
+        - '80'
+
+    - name: Enable UFW firewall with default deny incoming
+      ufw:
+        state: enabled
+        policy: deny
+        direction: incoming
+
+    # --- INTEGRATED SMOKE TESTS ---
+    - name: "[SMOKE 1] Verify RBAC users"
+      command: "id {{ item }}"
+      loop: [sysadmin_alex, auditor_mike, deployer, currencyapp]
+      changed_when: false
+
+    - name: "[SMOKE 2] Verify deployer SSH key auth"
+      command: sudo -u deployer ssh -i /home/deployer/.ssh/deployer_key -o StrictHostKeyChecking=no deployer@localhost "whoami"
+      register: ssh_check
+      failed_when: "'deployer' not in ssh_check.stdout"
+      changed_when: false
+
+    - name: "[SMOKE 3] Verify Go Core API (/api/rates)"
+      uri:
+        url: http://127.0.0.1:80/api/rates
+        return_content: yes
+        status_code: 200
+      register: rates_resp
+
+    - name: "[SMOKE 4] Verify Docker Converter API (/api/convert)"
+      uri:
+        url: http://127.0.0.1:80/api/convert
+        return_content: yes
+        status_code: 200
+      register: convert_resp
+
+    - name: "[SMOKE 5] Verify UFW firewall status"
+      command: ufw status
+      register: ufw_status
+      failed_when: "'Status: active' not in ufw_status.stdout"
+      changed_when: false
+
+    - name: "[SMOKE 6] Summary"
+      debug:
+        msg: "ALL SMOKE TESTS PASSED! Rates: {{ rates_resp.status }}, Convert: {{ convert_resp.status }}"
+
+  handlers:
+    - name: Restart currency-api
+      systemd:
+        name: currency-api
+        state: restarted
+
+    - name: Restart nginx
+      systemd:
+        name: nginx
+        state: restarted
